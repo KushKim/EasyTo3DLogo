@@ -1,47 +1,156 @@
 # -*- mode: python ; coding: utf-8 -*-
+
+import os
+import sys
+from pathlib import Path
+
 from PyInstaller.utils.hooks import collect_all
+
+
+PROJECT_DIR = Path(__file__).resolve().parent
+
+FFMPEG_DIR = os.environ.get("FFMPEG_DIR")
+
+if not FFMPEG_DIR:
+    raise RuntimeError(
+        "FFMPEG_DIR 환경 변수가 설정되지 않았습니다. "
+        "빌드 전에 FFmpeg 폴더를 지정해야 합니다."
+    )
+
+FFMPEG_DIR = Path(FFMPEG_DIR)
+
+if not FFMPEG_DIR.is_dir():
+    raise RuntimeError(
+        f"FFmpeg 폴더를 찾을 수 없습니다: {FFMPEG_DIR}"
+    )
+
+
+# --------------------------------------------------
+# Dependencies
+# --------------------------------------------------
 
 datas = []
 binaries = []
 hiddenimports = []
-tmp_ret = collect_all('moderngl')
-datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
-tmp_ret = collect_all('glcontext')
-datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 
+for package in ("moderngl", "glcontext"):
+    package_datas, package_binaries, package_hiddenimports = collect_all(package)
+
+    datas += package_datas
+    binaries += package_binaries
+    hiddenimports += package_hiddenimports
+
+
+# --------------------------------------------------
+# FFmpeg
+# --------------------------------------------------
+
+ffmpeg_files = [
+    file_path
+    for file_path in FFMPEG_DIR.iterdir()
+    if file_path.is_file()
+]
+
+if not ffmpeg_files:
+    raise RuntimeError(
+        f"FFmpeg 실행 파일을 찾을 수 없습니다: {FFMPEG_DIR}"
+    )
+
+for file_path in ffmpeg_files:
+    binaries.append(
+        (str(file_path), "ffmpeg")
+    )
+
+
+# --------------------------------------------------
+# Analysis
+# --------------------------------------------------
 
 a = Analysis(
-    ['MakeLogo3D.py'],
-    pathex=[],
+    ["Main.py"],
+    pathex=[str(PROJECT_DIR)],
     binaries=binaries,
     datas=datas,
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},
-    runtime_hooks=[],
-    excludes=['PySide6.QtWebEngineCore', 'PySide6.QtWebEngineWidgets', 'PySide6.QtWebEngineQuick', 'PySide6.QtPdf', 'PySide6.QtPdfWidgets', 'PySide6.QtQml', 'PySide6.QtQuick', 'PySide6.QtQuickWidgets', 'PySide6.QtMultimedia', 'PySide6.QtMultimediaWidgets', 'PySide6.QtNetwork', 'PySide6.QtSql', 'PySide6.QtTest', 'PySide6.QtCharts', 'tkinter'],
+    runtime_hooks=[
+        str(PROJECT_DIR / "runtime_hook.py")
+    ],
+    excludes=[
+        "PySide6.QtWebEngineCore",
+        "PySide6.QtWebEngineWidgets",
+        "PySide6.QtWebEngineQuick",
+        "PySide6.QtPdf",
+        "PySide6.QtPdfWidgets",
+        "PySide6.QtQml",
+        "PySide6.QtQuick",
+        "PySide6.QtQuickWidgets",
+        "PySide6.QtMultimedia",
+        "PySide6.QtMultimediaWidgets",
+        "PySide6.QtNetwork",
+        "PySide6.QtSql",
+        "PySide6.QtTest",
+        "PySide6.QtCharts",
+        "tkinter",
+    ],
     noarchive=False,
     optimize=0,
 )
+
+
+# --------------------------------------------------
+# PYZ
+# --------------------------------------------------
+
 pyz = PYZ(a.pure)
+
+
+# --------------------------------------------------
+# Executable
+# --------------------------------------------------
 
 exe = EXE(
     pyz,
     a.scripts,
-    a.binaries,
-    a.datas,
     [],
-    name='SVG_VJ_Studio',
+    exclude_binaries=True,
+    name="EasyTo3DLogo",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,
-    upx_exclude=[],
-    runtime_tmpdir=None,
+    upx=False,
     console=False,
     disable_windowed_traceback=False,
-    argv_emulation=False,
-    target_arch=None,
-    codesign_identity=None,
-    entitlements_file=None,
 )
+
+
+# --------------------------------------------------
+# COLLECT
+# --------------------------------------------------
+
+coll = COLLECT(
+    exe,
+    a.binaries,
+    a.datas,
+    strip=False,
+    upx=False,
+    name="EasyTo3DLogo",
+)
+
+
+# --------------------------------------------------
+# macOS Application Bundle
+# --------------------------------------------------
+
+if sys.platform == "darwin":
+
+    app = BUNDLE(
+        coll,
+        name="EasyTo3DLogo.app",
+        icon=None,
+        bundle_identifier="com.kushkim.easytodlogo",
+        info_plist={
+            "NSHighResolutionCapable": True,
+        },
+    )
