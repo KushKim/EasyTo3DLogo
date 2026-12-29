@@ -1,0 +1,224 @@
+name: Build and Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+
+  # ================================================
+  # Windows x64
+  # ================================================
+
+  build-windows:
+
+    name: Build Windows x64
+
+    runs-on: windows-latest
+
+    steps:
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Download FFmpeg
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $download = "$env:RUNNER_TEMP\ffmpeg.zip"
+          $extract = "$env:RUNNER_TEMP\ffmpeg"
+
+          Invoke-WebRequest `
+            -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" `
+            -OutFile $download
+
+          Expand-Archive `
+            -Path $download `
+            -DestinationPath $extract `
+            -Force
+
+          $ffmpegRoot = Get-ChildItem $extract -Directory |
+            Select-Object -First 1
+
+          if (-not $ffmpegRoot) {
+            throw "FFmpeg 압축 파일을 찾을 수 없습니다."
+          }
+
+          $bin = Join-Path $ffmpegRoot.FullName "bin"
+
+          if (-not (Test-Path (Join-Path $bin "ffmpeg.exe"))) {
+            throw "ffmpeg.exe를 찾을 수 없습니다."
+          }
+
+          "FFMPEG_DIR=$bin" | Out-File `
+            -FilePath $env:GITHUB_ENV `
+            -Append `
+            -Encoding utf8
+
+      - name: Build application
+        shell: pwsh
+        run: |
+          python -m PyInstaller --noconfirm --clean SVG_VJ_Studio.spec
+
+          if (-not (Test-Path "dist\EasyTo3DLogo\EasyTo3DLogo.exe")) {
+            throw "빌드 결과물에서 실행 파일을 찾을 수 없습니다."
+          }
+
+      - name: Create ZIP
+        shell: pwsh
+        run: |
+          Compress-Archive `
+            -Path "dist\EasyTo3DLogo" `
+            -DestinationPath "EasyTo3DLogo-Windows-x64.zip" `
+            -Force
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: EasyTo3DLogo-Windows-x64
+          path: EasyTo3DLogo-Windows-x64.zip
+          if-no-files-found: error
+
+
+  # ================================================
+  # macOS Apple Silicon ARM64
+  # ================================================
+
+  build-macos:
+
+    name: Build macOS ARM64
+
+    runs-on: macos-14-xlarge
+
+    steps:
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify architecture
+        shell: bash
+        run: |
+          echo "Architecture: $(uname -m)"
+
+          if [ "$(uname -m)" != "arm64" ]; then
+            echo "This runner is not Apple Silicon."
+            exit 1
+          fi
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Download FFmpeg
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          FFMPEG_ROOT="$RUNNER_TEMP/ffmpeg"
+          mkdir -p "$FFMPEG_ROOT"
+
+          curl -fL \
+            "https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffmpeg.zip" \
+            -o "$RUNNER_TEMP/ffmpeg.zip"
+
+          unzip -o "$RUNNER_TEMP/ffmpeg.zip" -d "$FFMPEG_ROOT"
+
+          FFMPEG_SOURCE="$(find "$FFMPEG_ROOT" -type f -name ffmpeg -print -quit)"
+
+          if [ -z "$FFMPEG_SOURCE" ]; then
+            echo "FFmpeg executable not found."
+            exit 1
+          fi
+
+          mkdir -p "$FFMPEG_ROOT/bin"
+
+          cp "$FFMPEG_SOURCE" "$FFMPEG_ROOT/bin/ffmpeg"
+          chmod +x "$FFMPEG_ROOT/bin/ffmpeg"
+
+          echo "FFMPEG_DIR=$FFMPEG_ROOT/bin" >> "$GITHUB_ENV"
+
+      - name: Build application
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python -m PyInstaller --noconfirm --clean SVG_VJ_Studio.spec
+
+          if [ ! -d "dist/EasyTo3DLogo.app" ]; then
+            echo "Application bundle was not created."
+            exit 1
+          fi
+
+      - name: Create ZIP
+        shell: bash
+        run: |
+          ditto \
+            -c \
+            -k \
+            --sequesterRsrc \
+            --keepParent \
+            "dist/EasyTo3DLogo.app" \
+            "EasyTo3DLogo-macOS-arm64.zip"
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: EasyTo3DLogo-macOS-arm64
+          path: EasyTo3DLogo-macOS-arm64.zip
+          if-no-files-found: error
+
+
+  # ================================================
+  # GitHub Release
+  # ================================================
+
+  release:
+
+    name: Publish GitHub Release
+
+    needs:
+      - build-windows
+      - build-macos
+
+    if: startsWith(github.ref, 'refs/tags/')
+
+    runs-on: ubuntu-latest
+
+    steps:
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+
+      - name: Publish Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-assets/**/*.zip
