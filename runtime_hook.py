@@ -1,3 +1,4 @@
+
 import os
 import sys
 from pathlib import Path
@@ -27,28 +28,4 @@ def configure_ffmpeg():
             pass
 
 
-def configure_moderngl():
-    """
-    운영체제에 맞는 ModernGL standalone context 백엔드를 지정한다.
-    """
-    try:
-        import moderngl
-    except ImportError:
-        return
-
-    original_create_context = moderngl.create_standalone_context
-
-    def create_standalone_context(*args, **kwargs):
-        if kwargs.get("backend") is None:
-            if sys.platform == "darwin":
-                kwargs["backend"] = "cgl"
-            elif os.name == "nt":
-                kwargs["backend"] = "wgl"
-
-        return original_create_context(*args, **kwargs)
-
-    moderngl.create_standalone_context = create_standalone_context
-
-
 configure_ffmpeg()
-configure_moderngl()

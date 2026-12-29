@@ -45,6 +45,21 @@ for package in ("moderngl", "glcontext"):
 
 
 # --------------------------------------------------
+# Platform-specific OpenGL backend
+# --------------------------------------------------
+
+if sys.platform == "win32":
+    hiddenimports.append("glcontext.wgl")
+
+elif sys.platform == "darwin":
+    hiddenimports.append("glcontext.darwin")
+
+
+# 중복 제거
+hiddenimports = list(dict.fromkeys(hiddenimports))
+
+
+# --------------------------------------------------
 # FFmpeg
 # --------------------------------------------------
 
