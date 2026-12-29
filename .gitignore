@@ -33,3 +33,7 @@ Desktop.ini
 # Temporary files
 *.tmp
 *.temp
+
+# Local test renders
+tests/_render_out/
+_debug_b.png

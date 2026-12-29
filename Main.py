@@ -11,14 +11,35 @@ import numpy as np
 import cv2
 
 from PySide6.QtCore import Qt, QThread, Signal, QTimer
-from PySide6.QtGui import QColor, QImage, QPainter, QPixmap
+from PySide6.QtGui import QColor, QIcon, QImage, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QLabel, QPushButton, QFileDialog,
     QVBoxLayout, QHBoxLayout, QGridLayout, QGroupBox, QComboBox, QSpinBox,
     QSlider, QLineEdit, QColorDialog, QProgressBar, QMessageBox,
-    QScrollArea, QFrame, QSizePolicy, QSplitter
+    QScrollArea, QFrame, QSizePolicy, QSplitter, QTabWidget
 )
+
+from core.material import MATERIAL_PRESETS, resolve_material
+from core.mesh_generator import generate_logo_mesh
+
+
+def app_resource_path(*parts: str) -> Path:
+    if getattr(sys, "frozen", False):
+        base = Path(sys._MEIPASS)
+    else:
+        base = Path(__file__).resolve().parent
+    return base.joinpath(*parts)
+
+
+def load_app_icon() -> QIcon:
+    for name in ("EasyTo3DLogo.ico", "EasyTo3DLogo.icns", "EasyTo3DLogo.png"):
+        path = app_resource_path("assets", name)
+        if path.is_file():
+            icon = QIcon(str(path))
+            if not icon.isNull():
+                return icon
+    return QIcon()
 
 APP_STYLE = """
 QMainWindow, QWidget { background:#17191f; color:#eeeeF2; font-family:'Segoe UI', 'Malgun Gothic'; font-size:9.5pt; }
@@ -460,23 +481,30 @@ class GpuRenderer:
 
     VERTEX_SHADER = """
     #version 330
-    in vec2 in_pos;
+    in vec3 in_pos;
     in vec2 in_uv;
+    in vec3 in_normal;
     out vec2 v_uv;
+    out vec3 v_normal;
     uniform vec2 u_canvas;
     uniform vec2 u_logo_size;
     uniform float u_logo_scale;
     uniform mat3 u_rot;
-    uniform float u_z;
+    uniform float u_depth;
     uniform vec2 u_shift;
+    uniform float u_focal_scale;
+    uniform float u_camera_distance;
+    uniform int u_ortho;
+    out vec3 v_view;
     void main() {
         float fit = min((u_canvas.x * 0.82) / u_logo_size.x,
                         (u_canvas.y * 0.72) / u_logo_size.y) * u_logo_scale;
-        vec3 p = vec3(in_pos * u_logo_size * fit, u_z);
+        vec3 p = vec3(in_pos.xy * u_logo_size * fit, in_pos.z * u_depth);
         vec3 r = u_rot * p;
-        float focal = max(u_canvas.x, u_canvas.y) * 1.65;
-        float denom = max(100.0, focal - r.z);
-        vec2 screen = vec2(r.x, r.y) * focal / denom;
+        r.z -= u_camera_distance;
+        float focal = max(u_canvas.x, u_canvas.y) * max(0.35, u_focal_scale);
+        float denom = (u_ortho == 1) ? focal : max(100.0, focal - r.z);
+        vec2 screen = (u_ortho == 1) ? vec2(r.x, r.y) : vec2(r.x, r.y) * focal / denom;
         screen += u_canvas * 0.5 + u_shift;
         vec2 ndc = vec2(screen.x / u_canvas.x * 2.0 - 1.0,
                          screen.y / u_canvas.y * 2.0 - 1.0);
@@ -486,6 +514,8 @@ class GpuRenderer:
                      - (2.0 * far_plane * near_plane) / (far_plane - near_plane);
         gl_Position = vec4(ndc * denom, clip_z, denom);
         v_uv = in_uv;
+        v_normal = normalize(u_rot * in_normal);
+        v_view = normalize(vec3(0.0, 0.0, focal) - r);
     }
     """
 
@@ -496,8 +526,62 @@ class GpuRenderer:
     uniform vec3 u_tint;
     uniform float u_rgb_split;
     uniform vec2 u_texel;
+    uniform int u_pbr;
+    uniform vec3 u_base_color;
+    uniform float u_metallic;
+    uniform float u_roughness;
+    uniform float u_specular;
+    uniform float u_emission;
+    uniform float u_opacity;
+    uniform int u_style;
+    uniform vec3 u_light_dir;
+    uniform vec3 u_light_color;
+    uniform float u_light_intensity;
+    uniform vec3 u_fill_dir;
+    uniform vec3 u_fill_color;
+    uniform float u_fill_intensity;
+    uniform vec3 u_rim_dir;
+    uniform vec3 u_rim_color;
+    uniform float u_rim_intensity;
+    uniform float u_ambient;
     in vec2 v_uv;
+    in vec3 v_normal;
+    in vec3 v_view;
     out vec4 fragColor;
+    vec3 apply_light(vec3 N, vec3 V, vec3 albedo, vec3 L, vec3 light_color, float intensity) {
+        vec3 H = normalize(L + V);
+        float ndl = max(dot(N, L), 0.0);
+        float ndh = max(dot(N, H), 0.0);
+        float rough = clamp(u_roughness, 0.04, 1.0);
+        float spec_power = mix(96.0, 8.0, rough);
+        if (u_style == 1) {
+            spec_power *= 0.55;
+        }
+        vec3 F0 = mix(vec3(0.04 * u_specular), albedo, u_metallic);
+        vec3 spec = F0 * pow(ndh, spec_power) * intensity;
+        vec3 diffuse = albedo * (1.0 - u_metallic) * ndl * intensity;
+        return (diffuse + spec) * light_color;
+    }
+    vec3 shade_pbr(vec3 albedo, float alpha) {
+        vec3 N = normalize(v_normal);
+        vec3 V = normalize(v_view);
+        if (dot(N, V) < 0.0) N = -N;
+        if (u_style == 3) {
+            float fres = pow(1.0 - max(dot(N, V), 0.0), 2.0);
+            albedo = mix(albedo, vec3(albedo.b, albedo.r, albedo.g), fres);
+        }
+        vec3 color = albedo * u_ambient * mix(1.0, 0.62, u_metallic);
+        color += apply_light(N, V, albedo, normalize(u_light_dir), u_light_color, u_light_intensity);
+        color += apply_light(N, V, albedo, normalize(u_fill_dir), u_fill_color, u_fill_intensity);
+        float rim = pow(1.0 - max(dot(N, V), 0.0), 2.4) * max(dot(N, normalize(u_rim_dir)), 0.0);
+        color += u_rim_color * rim * u_rim_intensity;
+        vec3 R = reflect(-V, N);
+        float env = pow(max(R.z, 0.0), mix(48.0, 6.0, u_roughness));
+        color += mix(vec3(0.08), albedo, u_metallic) * env * (1.0 - u_roughness) * mix(0.45, 1.15, u_metallic);
+        color += albedo * (0.18 + 0.55 * max(dot(N, V), 0.0)) * u_metallic * (1.0 - u_roughness);
+        color += albedo * u_emission;
+        return color;
+    }
     vec4 sample_logo(vec2 uv) {
         if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
             return vec4(0.0);
@@ -531,11 +615,23 @@ class GpuRenderer:
                 base.a > 0.001 ? c_mid.g * base.a : 0.0,
                 sb.a > 0.001 ? c_b.b * sb.a : 0.0
             );
-            fragColor = vec4(rgb, a);
+            if (u_pbr == 1) {
+                vec3 lit = shade_pbr(rgb / max(a, 0.001), a);
+                fragColor = vec4(lit * a * u_opacity, a * u_opacity);
+            } else {
+                fragColor = vec4(rgb, a);
+            }
         } else {
             if (base.a <= 0.001) discard;
             vec3 rgb = apply_color_mode(base.rgb);
-            fragColor = vec4(rgb * base.a, base.a);
+            float alpha = base.a * u_opacity;
+            if (u_pbr == 1) {
+                vec3 albedo = mix(rgb, u_base_color, 0.85);
+                vec3 lit = shade_pbr(albedo, base.a);
+                fragColor = vec4(lit * alpha, alpha);
+            } else {
+                fragColor = vec4(rgb * alpha, alpha);
+            }
         }
     }
     """
@@ -543,23 +639,29 @@ class GpuRenderer:
     SIDE_VERTEX_SHADER = """
     #version 330
     in vec3 in_pos;
-    in vec2 in_normal;
+    in vec3 in_normal;
     uniform vec2 u_canvas;
     uniform vec2 u_logo_size;
     uniform float u_logo_scale;
     uniform mat3 u_rot;
     uniform float u_depth;
     uniform vec2 u_shift;
+    uniform float u_focal_scale;
+    uniform float u_camera_distance;
+    uniform int u_ortho;
     out vec3 v_normal;
+    out vec3 v_view;
     void main() {
         float fit = min((u_canvas.x * 0.82) / u_logo_size.x,
                         (u_canvas.y * 0.72) / u_logo_size.y) * u_logo_scale;
         vec3 p = vec3(in_pos.xy * u_logo_size * fit, in_pos.z * u_depth);
         vec3 r = u_rot * p;
-        v_normal = normalize(u_rot * vec3(in_normal, 0.0));
-        float focal = max(u_canvas.x, u_canvas.y) * 1.65;
-        float denom = max(100.0, focal - r.z);
-        vec2 screen = vec2(r.x, r.y) * focal / denom;
+        r.z -= u_camera_distance;
+        v_normal = normalize(u_rot * in_normal);
+        float focal = max(u_canvas.x, u_canvas.y) * max(0.35, u_focal_scale);
+        float denom = (u_ortho == 1) ? focal : max(100.0, focal - r.z);
+        vec2 screen = (u_ortho == 1) ? vec2(r.x, r.y) : vec2(r.x, r.y) * focal / denom;
+        v_view = normalize(vec3(0.0, 0.0, focal) - r);
         screen += u_canvas * 0.5 + u_shift;
         vec2 ndc = vec2(screen.x / u_canvas.x * 2.0 - 1.0,
                          screen.y / u_canvas.y * 2.0 - 1.0);
@@ -575,22 +677,57 @@ class GpuRenderer:
     #version 330
     uniform vec3 u_side_color;
     uniform vec3 u_light_dir;
+    uniform vec3 u_light_color;
+    uniform float u_light_intensity;
+    uniform vec3 u_fill_dir;
+    uniform vec3 u_fill_color;
+    uniform float u_fill_intensity;
+    uniform vec3 u_rim_dir;
+    uniform vec3 u_rim_color;
+    uniform float u_rim_intensity;
+    uniform float u_ambient;
+    uniform float u_metallic;
+    uniform float u_roughness;
+    uniform float u_specular;
+    uniform float u_emission;
+    uniform float u_opacity;
+    uniform int u_style;
     uniform float u_shininess;
     in vec3 v_normal;
+    in vec3 v_view;
     out vec4 fragColor;
+    vec3 apply_light(vec3 N, vec3 V, vec3 albedo, vec3 L, vec3 light_color, float intensity) {
+        vec3 H = normalize(L + V);
+        float ndl = max(dot(N, L), 0.0);
+        float ndh = max(dot(N, H), 0.0);
+        float rough = clamp(u_roughness, 0.04, 1.0);
+        float spec_power = mix(96.0, 8.0, rough);
+        if (u_style == 1) spec_power *= 0.55;
+        vec3 F0 = mix(vec3(0.04 * u_specular), albedo, u_metallic);
+        vec3 spec = F0 * pow(ndh, spec_power) * intensity;
+        vec3 diffuse = albedo * (1.0 - u_metallic) * ndl * intensity;
+        return (diffuse + spec) * light_color;
+    }
     void main() {
         vec3 N = normalize(v_normal);
-        vec3 V = vec3(0.0, 0.0, 1.0);
+        vec3 V = normalize(v_view);
         if (dot(N, V) < 0.0) N = -N;
-        vec3 L = normalize(u_light_dir);
-        float ndl = max(dot(N, L), 0.0);
-        vec3 H = normalize(L + V);
-        float spec = pow(max(dot(N, H), 0.0), mix(14.0, 96.0, u_shininess));
-        float ambient = 0.36;
-        float diffuse = 0.64 * ndl;
-        vec3 color = u_side_color * (ambient + diffuse)
-                   + mix(vec3(1.0), u_side_color * 1.35, 0.35) * spec * (u_shininess * 0.95);
-        fragColor = vec4(clamp(color, 0.0, 1.0), 1.0);
+        vec3 albedo = u_side_color;
+        if (u_style == 3) {
+            float fres = pow(1.0 - max(dot(N, V), 0.0), 2.0);
+            albedo = mix(albedo, vec3(albedo.b, albedo.r, albedo.g), fres);
+        }
+        vec3 color = albedo * u_ambient * mix(1.0, 0.62, u_metallic);
+        color += apply_light(N, V, albedo, normalize(u_light_dir), u_light_color, u_light_intensity);
+        color += apply_light(N, V, albedo, normalize(u_fill_dir), u_fill_color, u_fill_intensity);
+        float rim = pow(1.0 - max(dot(N, V), 0.0), 2.4) * max(dot(N, normalize(u_rim_dir)), 0.0);
+        color += u_rim_color * rim * u_rim_intensity;
+        vec3 R = reflect(-V, N);
+        float env = pow(max(R.z, 0.0), mix(48.0, 6.0, u_roughness));
+        color += mix(vec3(0.08), albedo, u_metallic) * env * (1.0 - u_roughness) * mix(0.45, 1.15, u_metallic);
+        color += albedo * (0.18 + 0.55 * max(dot(N, V), 0.0)) * u_metallic * (1.0 - u_roughness);
+        color += albedo * u_emission;
+        fragColor = vec4(clamp(color, 0.0, 1.0), u_opacity);
     }
     """
 
@@ -667,13 +804,33 @@ class GpuRenderer:
     in vec2 v_uv;
     out vec4 fragColor;
     void main() {
-        vec2 d = u_direction * u_texel * u_radius;
-        vec4 c = texture(u_tex, v_uv) * 0.227027;
-        c += texture(u_tex, v_uv + d*1.384615) * 0.316216;
-        c += texture(u_tex, v_uv - d*1.384615) * 0.316216;
-        c += texture(u_tex, v_uv + d*3.230769) * 0.070270;
-        c += texture(u_tex, v_uv - d*3.230769) * 0.070270;
-        fragColor = c;
+        // Sample every texel so a large radius cannot skip pixels and
+        // reprint faint copies of the logo around the original.
+        vec2 dir = u_direction * u_texel;
+        float sigma = max(u_radius, 0.75);
+        int extent = int(clamp(ceil(sigma * 2.5), 1.0, 16.0));
+        vec4 sum = vec4(0.0);
+        float wsum = 0.0;
+        for (int i = -16; i <= 16; ++i) {
+            if (i < -extent || i > extent) {
+                continue;
+            }
+            float x = float(i);
+            float w = exp(-0.5 * (x * x) / (sigma * sigma));
+            sum += texture(u_tex, v_uv + dir * x) * w;
+            wsum += w;
+        }
+        fragColor = sum / max(wsum, 1e-5);
+    }
+    """
+
+    COPY_FRAGMENT_SHADER = """
+    #version 330
+    uniform sampler2D u_tex;
+    in vec2 v_uv;
+    out vec4 fragColor;
+    void main() {
+        fragColor = texture(u_tex, v_uv);
     }
     """
 
@@ -714,9 +871,22 @@ class GpuRenderer:
         self.logo_size = (1, 1)
         self.bg_texture = None
         self.bg_key = None
+        self.logo_mesh = None
+        self.front_vbo = None
+        self.front_ibo = None
+        self.front_vao = None
+        self.back_vbo = None
+        self.back_ibo = None
+        self.back_vao = None
         self.side_vbo = None
+        self.side_ibo = None
         self.side_vao = None
-        self.side_vertex_count = 0
+        self.side_index_count = 0
+        self.bevel_vbo = None
+        self.bevel_ibo = None
+        self.bevel_vao = None
+        self.bevel_index_count = 0
+        self.mesh_key = None
         self.side_color = (0.12, 0.12, 0.12)
         self._make_programs()
         self._make_geometry()
@@ -735,6 +905,9 @@ class GpuRenderer:
         self.blur_program = self.ctx.program(
             vertex_shader=self.FULLSCREEN_VERTEX_SHADER,
             fragment_shader=self.BLUR_FRAGMENT_SHADER)
+        self.copy_program = self.ctx.program(
+            vertex_shader=self.FULLSCREEN_VERTEX_SHADER,
+            fragment_shader=self.COPY_FRAGMENT_SHADER)
         self.effect_program = self.ctx.program(
             vertex_shader=self.FULLSCREEN_VERTEX_SHADER,
             fragment_shader=self.EFFECT_FRAGMENT_SHADER)
@@ -746,32 +919,84 @@ class GpuRenderer:
             fragment_shader=self.BG_IMAGE_FRAGMENT_SHADER)
 
     def _make_geometry(self):
-        vertices = np.array([
-            -0.5, -0.5, 0.0, 1.0,
-             0.5, -0.5, 1.0, 1.0,
-             0.5,  0.5, 1.0, 0.0,
-            -0.5,  0.5, 0.0, 0.0,
-        ], dtype="f4")
-        indices = np.array([0, 1, 2, 0, 2, 3], dtype="i4")
-        self.vbo = self.ctx.buffer(vertices.tobytes())
-        self.ibo = self.ctx.buffer(indices.tobytes())
-        self.logo_vao = self.ctx.vertex_array(
-            self.logo_program, [(self.vbo, "2f 2f", "in_pos", "in_uv")],
-            self.ibo, index_element_size=4)
+        self.vbo = None
+        self.ibo = None
+        self.logo_vao = None
         self.composite_vao = self.ctx.vertex_array(self.composite_program, [])
         self.blur_vao = self.ctx.vertex_array(self.blur_program, [])
+        self.copy_vao = self.ctx.vertex_array(self.copy_program, [])
+        self.blur_small_a = None
+        self.blur_small_b = None
+        self.blur_small_size = (0, 0)
         self.effect_vao = self.ctx.vertex_array(self.effect_program, [])
         self.gradient_vao = self.ctx.vertex_array(self.gradient_program, [])
         self.bg_image_vao = self.ctx.vertex_array(self.bg_image_program, [])
 
-    def _new_target(self, with_depth=False):
-        tex = self.ctx.texture((self.width, self.height), 4, dtype="f1")
+    def _release_mesh_gpu(self):
+        for name in (
+            "front_vao", "front_vbo", "front_ibo",
+            "back_vao", "back_vbo", "back_ibo",
+            "side_vao", "side_vbo", "side_ibo",
+            "bevel_vao", "bevel_vbo", "bevel_ibo",
+        ):
+            obj = getattr(self, name, None)
+            if obj is not None:
+                obj.release()
+                setattr(self, name, None)
+        self.side_index_count = 0
+        self.bevel_index_count = 0
+        self.logo_mesh = None
+        self.mesh_key = None
+
+    def _upload_face_part(self, part, program):
+        if part.empty:
+            return None, None, None
+        vbo = self.ctx.buffer(np.ascontiguousarray(part.vertices, dtype="f4").tobytes())
+        ibo = self.ctx.buffer(np.ascontiguousarray(part.indices, dtype="u4").tobytes())
+        vao = self.ctx.vertex_array(
+            program, [(vbo, "3f 2f 3f", "in_pos", "in_uv", "in_normal")],
+            ibo, index_element_size=4)
+        return vao, vbo, ibo
+
+    def _upload_side_part(self, part):
+        if part.empty:
+            return None, None, None
+        vbo = self.ctx.buffer(np.ascontiguousarray(part.vertices, dtype="f4").tobytes())
+        ibo = self.ctx.buffer(np.ascontiguousarray(part.indices, dtype="u4").tobytes())
+        vao = self.ctx.vertex_array(
+            self.side_program, [(vbo, "3f 3f", "in_pos", "in_normal")],
+            ibo, index_element_size=4)
+        return vao, vbo, ibo
+
+    def _new_target(self, with_depth=False, size=None, dtype="f1"):
+        tw, th = size if size is not None else (self.width, self.height)
+        tex = self.ctx.texture((int(tw), int(th)), 4, dtype=dtype)
         tex.filter = (self.mgl.LINEAR, self.mgl.LINEAR)
         tex.repeat_x = False
         tex.repeat_y = False
-        depth = self.ctx.depth_renderbuffer((self.width, self.height)) if with_depth else None
+        depth = self.ctx.depth_renderbuffer((int(tw), int(th))) if with_depth else None
         fbo = self.ctx.framebuffer(color_attachments=[tex], depth_attachment=depth)
         return tex, fbo, depth
+
+    def _release_target(self, pair):
+        if not pair:
+            return
+        pair[1].release()
+        pair[0].release()
+        if len(pair) > 2 and pair[2] is not None:
+            pair[2].release()
+
+    def _ensure_blur_small(self, width: int, height: int):
+        size = (max(2, int(width)), max(2, int(height)))
+        if self.blur_small_size == size and self.blur_small_a is not None:
+            return
+        self._release_target(self.blur_small_a)
+        self._release_target(self.blur_small_b)
+        # Float targets keep the faint outer glow from vanishing after
+        # several blur passes on an 8-bit buffer.
+        self.blur_small_a = self._new_target(size=size, dtype="f4")
+        self.blur_small_b = self._new_target(size=size, dtype="f4")
+        self.blur_small_size = size
 
     def _allocate_targets(self, width: int, height: int):
         self.width, self.height = int(width), int(height)
@@ -814,115 +1039,64 @@ class GpuRenderer:
         self.bg_key = key
         return True
 
-    def _ensure_logo(self, logo: np.ndarray):
-        key = (id(logo), logo.shape, logo.strides)
-        if key == self.logo_key and self.logo_texture is not None:
-            return
-        if self.logo_texture is not None:
-            self.logo_texture.release()
-        rgba = np.ascontiguousarray(logo, dtype=np.uint8)
-        h, w = rgba.shape[:2]
-        self.logo_size = (w, h)
-        self.logo_texture = self.ctx.texture((w, h), 4, rgba.tobytes(), alignment=1)
-        self.logo_texture.filter = (self.mgl.LINEAR, self.mgl.LINEAR)
-        self.logo_texture.repeat_x = False
-        self.logo_texture.repeat_y = False
-        self.logo_key = key
-        self._logo_ref = logo
+    def _mesh_params(self, s: dict | None) -> tuple:
+        s = s or {}
+        extrusion = float(s.get("extrusion", 0.0))
+        bevel_width = float(s.get("bevel_width", 0.0))
+        bevel_depth = float(s.get("bevel_depth", 0.0))
+        bevel_segments = int(s.get("bevel_segments", 3))
+        bevel_profile = str(s.get("bevel_profile", "round"))
+        bevel_smoothness = float(s.get("bevel_smoothness", 0.75))
+        # Extrusion depth is applied as a shader uniform unless bevel geometry
+        # depends on the depth/bevel ratio.
+        mesh_extrusion = extrusion if (bevel_width > 0.05 and bevel_depth > 0.05) else 0.0
+        return (
+            round(mesh_extrusion, 3), round(bevel_width, 3), round(bevel_depth, 3),
+            bevel_segments, bevel_profile, round(bevel_smoothness, 3),
+        )
 
-        if self.side_vao is not None:
-            self.side_vao.release()
-            self.side_vao = None
-        if self.side_vbo is not None:
-            self.side_vbo.release()
-            self.side_vbo = None
+    def _ensure_logo(self, logo: np.ndarray, s: dict | None = None):
+        key = (id(logo), logo.shape, logo.strides)
+        mesh_params = self._mesh_params(s)
+        rgba = np.ascontiguousarray(logo, dtype=np.uint8)
+        if key == self.logo_key and self.logo_texture is not None:
+            if mesh_params == self.mesh_key and self.logo_mesh is not None:
+                return
+        else:
+            if self.logo_texture is not None:
+                self.logo_texture.release()
+            h, w = rgba.shape[:2]
+            self.logo_size = (w, h)
+            self.logo_texture = self.ctx.texture((w, h), 4, rgba.tobytes(), alignment=1)
+            self.logo_texture.filter = (self.mgl.LINEAR, self.mgl.LINEAR)
+            self.logo_texture.repeat_x = False
+            self.logo_texture.repeat_y = False
+            self.logo_key = key
+            self._logo_ref = logo
+
+        self._release_mesh_gpu()
 
         alpha = rgba[:, :, 3]
-        # Slightly below 128 to cover anti-aliased edge pixels cleanly.
-        mask = (alpha >= 48).astype(np.uint8) * 255
-        contours, _ = cv2.findContours(mask, cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE)
-        filtered = [c for c in contours if cv2.arcLength(c, True) >= 5.0]
-
-        # Compute smooth outward normals from a padded, blurred alpha gradient field.
-        # Transparent padding ensures accurate normals even for edge-touching logos.
-        pad = 6
-        alpha_padded = cv2.copyMakeBorder(
-            alpha.astype(np.float32), pad, pad, pad, pad,
-            cv2.BORDER_CONSTANT, value=0.0
+        mesh = generate_logo_mesh(
+            rgba,
+            max_vertices=MAX_SIDE_VERTICES,
+            extrusion=float((s or {}).get("extrusion", 0.0)),
+            bevel_width=float((s or {}).get("bevel_width", 0.0)),
+            bevel_depth=float((s or {}).get("bevel_depth", 0.0)),
+            bevel_segments=int((s or {}).get("bevel_segments", 3)),
+            bevel_profile=str((s or {}).get("bevel_profile", "round")),
+            bevel_smoothness=float((s or {}).get("bevel_smoothness", 0.75)),
         )
-        smooth_alpha = cv2.GaussianBlur(alpha_padded, (0, 0), 2.2)
-        grad_x = cv2.Sobel(smooth_alpha, cv2.CV_32F, 1, 0, ksize=5)
-        grad_y = cv2.Sobel(smooth_alpha, cv2.CV_32F, 0, 1, ksize=5)
-
-        def sample_smooth_normal(px: float, py: float, fallback_x: float, fallback_y: float):
-            ix = min(w - 1, max(0, int(round(px)))) + pad
-            iy = min(h - 1, max(0, int(round(py)))) + pad
-            # Gradient points inward toward opaque pixels; negate to point outward.
-            nx = -float(grad_x[iy, ix])
-            ny = float(grad_y[iy, ix])  # flip Y to match GL 3D space (up = +Y)
-            mag = math.hypot(nx, ny)
-            if mag > 1e-4:
-                return nx / mag, ny / mag
-            return fallback_x, fallback_y
-
-        # Dynamically relax approximation epsilon for very complex SVGs.
-        epsilon = max(0.2, min(w, h) * 0.0002)
-        approx_contours = []
-        for _attempt in range(7):
-            approx_contours = []
-            est_vertices = 0
-            for c in filtered:
-                poly = cv2.approxPolyDP(c, epsilon, True).reshape(-1, 2)
-                if len(poly) >= 3:
-                    approx_contours.append(poly)
-                    est_vertices += len(poly) * 6
-            if est_vertices <= MAX_SIDE_VERTICES:
-                break
-            epsilon *= 1.65
-
-        side_vertices = []
-        for contour in approx_contours:
-            n_pts = len(contour)
-            # Precompute smooth normals per contour vertex so adjacent quads
-            # share continuous normals across the extruded side wall.
-            vert_normals = []
-            for i in range(n_pts):
-                px, py = float(contour[i][0]), float(contour[i][1])
-                p_prev = contour[(i - 1) % n_pts]
-                p_next = contour[(i + 1) % n_pts]
-                dx = float(p_next[0]) - float(p_prev[0])
-                dy = float(p_next[1]) - float(p_prev[1])
-                length = math.hypot(dx, dy)
-                fx, fy = (dy / length, dx / length) if length > 1e-4 else (0.0, 1.0)
-                vert_normals.append(sample_smooth_normal(px, py, fx, fy))
-
-            for i in range(n_pts):
-                j = (i + 1) % n_pts
-                x1, y1 = float(contour[i][0]) + 0.5, float(contour[i][1]) + 0.5
-                x2, y2 = float(contour[j][0]) + 0.5, float(contour[j][1]) + 0.5
-                if math.hypot(x2 - x1, y2 - y1) < 0.2:
-                    continue
-                n1 = vert_normals[i]
-                n2 = vert_normals[j]
-                a = (x1 / w - 0.5, 0.5 - y1 / h, 0.0)
-                b = (x2 / w - 0.5, 0.5 - y2 / h, 0.0)
-                c = (x2 / w - 0.5, 0.5 - y2 / h, -1.0)
-                d = (x1 / w - 0.5, 0.5 - y1 / h, -1.0)
-                side_vertices.extend((*a, *n1))
-                side_vertices.extend((*b, *n2))
-                side_vertices.extend((*c, *n2))
-                side_vertices.extend((*a, *n1))
-                side_vertices.extend((*c, *n2))
-                side_vertices.extend((*d, *n1))
-
-        if side_vertices:
-            side_data = np.asarray(side_vertices, dtype="f4")
-            self.side_vertex_count = len(side_data) // 5
-            self.side_vbo = self.ctx.buffer(side_data.tobytes())
-            self.side_vao = self.ctx.vertex_array(
-                self.side_program, [(self.side_vbo, "3f 2f", "in_pos", "in_normal")])
-        else:
-            self.side_vertex_count = 0
+        self.logo_mesh = mesh
+        self.mesh_key = mesh_params
+        self.front_vao, self.front_vbo, self.front_ibo = self._upload_face_part(
+            mesh.front, self.logo_program)
+        self.back_vao, self.back_vbo, self.back_ibo = self._upload_face_part(
+            mesh.back, self.logo_program)
+        self.side_vao, self.side_vbo, self.side_ibo = self._upload_side_part(mesh.side)
+        self.side_index_count = 0 if mesh.side.empty else int(mesh.side.index_count)
+        self.bevel_vao, self.bevel_vbo, self.bevel_ibo = self._upload_side_part(mesh.bevel)
+        self.bevel_index_count = 0 if mesh.bevel.empty else int(mesh.bevel.index_count)
 
         visible = rgba[:, :, :3][alpha > 16]
         if visible.size:
@@ -931,13 +1105,14 @@ class GpuRenderer:
         else:
             self.side_color = (0.12, 0.12, 0.12)
 
-    def _draw_quad(self, fbo, vao):
+    def _draw_quad(self, fbo, vao, size=None):
         self.ctx.disable(self.mgl.BLEND)
         self.ctx.disable(self.mgl.DEPTH_TEST)
         self.ctx.disable(self.mgl.CULL_FACE)
         self.ctx.scissor = None
         fbo.use()
-        self.ctx.viewport = (0, 0, self.width, self.height)
+        tw, th = size if size is not None else (self.width, self.height)
+        self.ctx.viewport = (0, 0, int(tw), int(th))
         vao.render(mode=self.mgl.TRIANGLES, vertices=3)
 
     def _resolve_side_color(self, s: dict) -> tuple:
@@ -953,13 +1128,89 @@ class GpuRenderer:
             return tuple(float(v) / 255.0 * 0.78 for v in tint)
         return self.side_color
 
+    def _camera_focal_scale(self, s: dict) -> float:
+        fov = float(s.get("camera_fov", 35.0))
+        fov = min(80.0, max(12.0, fov))
+        return 1.65 * (35.0 / fov)
+
+    def _apply_camera_uniforms(self, program, s: dict):
+        if "u_focal_scale" in program:
+            program["u_focal_scale"].value = self._camera_focal_scale(s)
+        if "u_camera_distance" in program:
+            program["u_camera_distance"].value = float(s.get("camera_distance", 0.0))
+        if "u_ortho" in program:
+            program["u_ortho"].value = 1 if s.get("camera_projection", "perspective") == "orthographic" else 0
+
+    def _light_vectors(self, s: dict) -> dict:
+        la = math.radians(float(s.get("light_angle", -35.0)))
+        main = np.array([math.sin(la), math.cos(la) * 0.7, 0.85], dtype=np.float32)
+        main /= max(1e-5, float(np.linalg.norm(main)))
+        fill = np.array([-math.sin(la) * 0.65, 0.25, 0.7], dtype=np.float32)
+        fill /= max(1e-5, float(np.linalg.norm(fill)))
+        rim = np.array([0.15, 0.35, -0.85], dtype=np.float32)
+        rim /= max(1e-5, float(np.linalg.norm(rim)))
+        main_color = s.get("light_color", (255, 255, 255))
+        fill_color = s.get("fill_color", (180, 196, 220))
+        rim_color = s.get("rim_color", (255, 244, 220))
+        return {
+            "main_dir": tuple(float(v) for v in main),
+            "fill_dir": tuple(float(v) for v in fill),
+            "rim_dir": tuple(float(v) for v in rim),
+            "main_color": tuple(float(v) / 255.0 for v in main_color),
+            "fill_color": tuple(float(v) / 255.0 for v in fill_color),
+            "rim_color": tuple(float(v) / 255.0 for v in rim_color),
+            "main_intensity": float(s.get("light_intensity", 1.0)),
+            "fill_intensity": float(s.get("fill_intensity", 0.35)),
+            "rim_intensity": float(s.get("rim_intensity", 0.28)),
+            "ambient": float(s.get("ambient_light", 0.32)),
+        }
+
+    def _apply_light_uniforms(self, program, s: dict):
+        lights = self._light_vectors(s)
+        mapping = {
+            "u_light_dir": lights["main_dir"],
+            "u_light_color": lights["main_color"],
+            "u_light_intensity": lights["main_intensity"],
+            "u_fill_dir": lights["fill_dir"],
+            "u_fill_color": lights["fill_color"],
+            "u_fill_intensity": lights["fill_intensity"],
+            "u_rim_dir": lights["rim_dir"],
+            "u_rim_color": lights["rim_color"],
+            "u_rim_intensity": lights["rim_intensity"],
+            "u_ambient": lights["ambient"],
+        }
+        for name, value in mapping.items():
+            if name in program:
+                program[name].value = value
+
+    def _apply_material_uniforms(self, program, material: dict):
+        mapping = {
+            "u_base_color": material["color"],
+            "u_side_color": material["color"],
+            "u_metallic": material["metallic"],
+            "u_roughness": material["roughness"],
+            "u_specular": material["specular"],
+            "u_emission": material["emission"],
+            "u_opacity": material["opacity"],
+            "u_style": material["style"],
+            "u_pbr": material["pbr"],
+        }
+        for name, value in mapping.items():
+            if name in program:
+                program[name].value = value
+
     def _render_extrusion_sides(self, s, rot_mat, depth):
-        if self.side_vao is None or self.side_vertex_count <= 0 or depth <= 0:
+        if self.side_vao is None or self.side_index_count <= 0 or depth <= 0:
             return
         fbo = self.layer[1]
         fbo.use()
         self.ctx.viewport = (0, 0, self.width, self.height)
-        self.ctx.disable(self.mgl.BLEND)
+        side_mat = resolve_material(s, "side", self._resolve_side_color(s))
+        if side_mat["opacity"] < 0.999:
+            self.ctx.enable(self.mgl.BLEND)
+            self.ctx.blend_func = (self.mgl.SRC_ALPHA, self.mgl.ONE_MINUS_SRC_ALPHA)
+        else:
+            self.ctx.disable(self.mgl.BLEND)
         self.ctx.disable(self.mgl.CULL_FACE)
         self.ctx.enable(self.mgl.DEPTH_TEST)
         self.ctx.depth_func = "<="
@@ -970,17 +1221,23 @@ class GpuRenderer:
         p["u_rot"].write(rot_mat.T.astype("f4").tobytes())
         p["u_depth"].value = float(depth)
         p["u_shift"].value = (0.0, 0.0)
-        p["u_side_color"].value = self._resolve_side_color(s)
-        la = math.radians(float(s.get("light_angle", -35.0)))
-        ld = np.array([math.sin(la), math.cos(la) * 0.7, 0.85], dtype=np.float32)
-        ld /= max(1e-5, float(np.linalg.norm(ld)))
-        p["u_light_dir"].value = (float(ld[0]), float(ld[1]), float(ld[2]))
-        p["u_shininess"].value = float(s.get("side_shininess", 30.0)) / 100.0
-        self.side_vao.render(mode=self.mgl.TRIANGLES, vertices=self.side_vertex_count)
+        self._apply_camera_uniforms(p, s)
+        self._apply_light_uniforms(p, s)
+        self._apply_material_uniforms(p, side_mat)
+        if "u_shininess" in p:
+            p["u_shininess"].value = float(s.get("side_shininess", 30.0)) / 100.0
+        self.side_vao.render(mode=self.mgl.TRIANGLES, vertices=self.side_index_count)
+        if self.bevel_vao is not None and self.bevel_index_count > 0:
+            bevel_mat = resolve_material(s, "bevel", side_mat["color"])
+            self._apply_material_uniforms(p, bevel_mat)
+            self.bevel_vao.render(mode=self.mgl.TRIANGLES, vertices=self.bevel_index_count)
 
-    def _render_logo_layer(self, s, rot_mat, z=0.0, shift=(0.0, 0.0),
+    def _render_logo_layer(self, s, rot_mat, face="front", shift=(0.0, 0.0),
                            rgb_split=0.0, clear_layer=True, use_depth=False,
-                           blend_over=False):
+                           blend_over=False, depth=0.0):
+        vao = self.front_vao if face == "front" else self.back_vao
+        if vao is None:
+            return
         self.layer[1].use()
         self.ctx.viewport = (0, 0, self.width, self.height)
         if clear_layer:
@@ -1000,8 +1257,13 @@ class GpuRenderer:
         p["u_logo_size"].value = (float(self.logo_size[0]), float(self.logo_size[1]))
         p["u_logo_scale"].value = float(s["logo_scale"])
         p["u_rot"].write(rot_mat.T.astype("f4").tobytes())
-        p["u_z"].value = float(z)
+        p["u_depth"].value = float(depth)
         p["u_shift"].value = (float(shift[0]), float(shift[1]))
+        self._apply_camera_uniforms(p, s)
+        self._apply_light_uniforms(p, s)
+        fallback = (1.0, 1.0, 1.0)
+        front_mat = resolve_material(s, "front", fallback)
+        self._apply_material_uniforms(p, front_mat)
         fit = min((self.width * 0.82) / self.logo_size[0],
                   (self.height * 0.72) / self.logo_size[1]) * float(s["logo_scale"])
         p["u_rgb_split"].value = float(rgb_split) / max(0.001, fit)
@@ -1012,7 +1274,7 @@ class GpuRenderer:
         p["u_tint"].value = tuple(float(v) / 255.0 for v in tint)
         self.logo_texture.use(location=0)
         p["u_logo"].value = 0
-        self.logo_vao.render(mode=self.mgl.TRIANGLES)
+        vao.render(mode=self.mgl.TRIANGLES)
 
     def _composite(self, source_texture, unpremul=False):
         dst = self.canvas_a if self.current_canvas == 0 else self.canvas_b
@@ -1025,17 +1287,47 @@ class GpuRenderer:
         self._draw_quad(out[1], self.composite_vao)
         self.current_canvas = 1 - self.current_canvas
 
-    def _blur(self, source_texture, radius):
-        self.blur_program["u_tex"].value = 0
-        self.blur_program["u_texel"].value = (1.0 / self.width, 1.0 / self.height)
-        self.blur_program["u_radius"].value = max(1.0, float(radius))
-        self.blur_program["u_direction"].value = (1.0, 0.0)
+    def _blur(self, source_texture, sigma):
+        sigma = max(0.75, float(sigma))
+        max_sigma = 5.0
+        min_side = 32
+        factor = 1
+        while sigma / factor > max_sigma:
+            next_factor = factor * 2
+            if min(self.width, self.height) // next_factor < min_side:
+                break
+            factor = next_factor
+        small_w = max(2, self.width // factor)
+        small_h = max(2, self.height // factor)
+        target_sigma = max(0.75, sigma / float(factor))
+        passes = 1 if target_sigma <= max_sigma else int(math.ceil((target_sigma / max_sigma) ** 2))
+        passes = max(1, min(passes, 16))
+        pass_sigma = max(0.75, target_sigma / math.sqrt(passes))
+        self._ensure_blur_small(small_w, small_h)
+        small_size = self.blur_small_size
+
+        self.copy_program["u_tex"].value = 0
         source_texture.use(location=0)
-        self._draw_quad(self.blur_a[1], self.blur_vao)
-        self.blur_program["u_direction"].value = (0.0, 1.0)
-        self.blur_a[0].use(location=0)
-        self._draw_quad(self.blur_b[1], self.blur_vao)
-        return self.blur_b[0]
+        self._draw_quad(self.blur_small_a[1], self.copy_vao, small_size)
+
+        self.blur_program["u_tex"].value = 0
+        self.blur_program["u_texel"].value = (1.0 / small_size[0], 1.0 / small_size[1])
+        self.blur_program["u_radius"].value = pass_sigma
+        src_is_a = True
+        for _ in range(passes):
+            self.blur_program["u_direction"].value = (1.0, 0.0)
+            (self.blur_small_a[0] if src_is_a else self.blur_small_b[0]).use(location=0)
+            self._draw_quad(
+                self.blur_small_b[1] if src_is_a else self.blur_small_a[1],
+                self.blur_vao, small_size)
+            src_is_a = not src_is_a
+            self.blur_program["u_direction"].value = (0.0, 1.0)
+            (self.blur_small_a[0] if src_is_a else self.blur_small_b[0]).use(location=0)
+            self._draw_quad(
+                self.blur_small_b[1] if src_is_a else self.blur_small_a[1],
+                self.blur_vao, small_size)
+            src_is_a = not src_is_a
+        return self.blur_small_a[0] if src_is_a else self.blur_small_b[0]
 
     def _effect(self, blurred, tint, strength, bloom=False):
         p = self.effect_program
@@ -1073,13 +1365,40 @@ class GpuRenderer:
 
     def render(self, logo: np.ndarray, s: dict, progress: float,
                preview: bool = False) -> np.ndarray:
+        # Final exports use 2x supersampling on HD/QHD frames for cleaner edges.
+        # 4K stays at native resolution to keep GPU memory bounded.
+        if (
+            not preview
+            and not s.get("_ss_pass")
+            and str(s.get("render_quality", "high")) == "high"
+            and max(int(s["width"]), int(s["height"])) <= 2560
+        ):
+            scale = 2
+            ss = dict(s)
+            ss["width"] = int(s["width"]) * scale
+            ss["height"] = int(s["height"]) * scale
+            ss["extrusion"] = float(s.get("extrusion", 0.0)) * scale
+            ss["rgb_split"] = float(s.get("rgb_split", 0.0)) * scale
+            ss["bevel_width"] = float(s.get("bevel_width", 0.0)) * scale
+            ss["bevel_depth"] = float(s.get("bevel_depth", 0.0)) * scale
+            ss["effect_scale"] = float(s.get("effect_scale", 1.0)) * scale
+            ss["_ss_pass"] = True
+            frame = self.render(logo, ss, progress, preview=False)
+            return cv2.resize(
+                frame, (int(s["width"]), int(s["height"])), interpolation=cv2.INTER_AREA
+            )
+
         self._ensure_size(int(s["width"]), int(s["height"]))
-        self._ensure_logo(logo)
+        self._ensure_logo(logo, s)
 
         angle = compute_animation_angle(progress, s)
         rot_mat = build_rotation_matrix(
             s["axis"], angle, s.get("tilt_x", 0.0), s.get("tilt_y", 0.0)
         )
+        cam_x = math.radians(float(s.get("camera_rot_x", 0.0)))
+        cam_y = math.radians(float(s.get("camera_rot_y", 0.0)))
+        if abs(cam_x) > 1e-6 or abs(cam_y) > 1e-6:
+            rot_mat = _rot_x(cam_x) @ _rot_y(cam_y) @ rot_mat
 
         transparent = (
             s["format"] in (FORMAT_MOV, FORMAT_WEBM)
@@ -1093,41 +1412,39 @@ class GpuRenderer:
         self._draw_background(s, transparent)
 
         depth = float(s["extrusion"])
-        if depth > 0.0 and self.side_vertex_count > 0:
+        rgb_split = float(s["rgb_split"])
+        if depth > 0.0 and self.side_index_count > 0:
             self.layer[1].use()
             self.layer[1].clear(0.0, 0.0, 0.0, 0.0, depth=1.0)
             self._render_extrusion_sides(s, rot_mat, depth)
-            # Determine which cap is closer to the camera after rotation + tilt.
+            # Draw the farther cap first so blended edges composite correctly.
             back_z = float((rot_mat @ np.array([0.0, 0.0, -depth], dtype=np.float32))[2])
-            rgb_split = float(s["rgb_split"])
-            caps = [
-                (-depth, rgb_split),
-                (0.0, rgb_split),
-            ] if back_z <= 0.0 else [
-                (0.0, rgb_split),
-                (-depth, rgb_split),
-            ]
-            for z_pos, split in caps:
+            faces = ["back", "front"] if back_z <= 0.0 else ["front", "back"]
+            for face in faces:
                 self._render_logo_layer(
-                    s, rot_mat, z_pos, (0.0, 0.0), split,
-                    clear_layer=False, use_depth=True, blend_over=True)
+                    s, rot_mat, face, (0.0, 0.0), rgb_split,
+                    clear_layer=False, use_depth=True, blend_over=True, depth=depth)
             self.ctx.disable(self.mgl.BLEND)
             self.ctx.disable(self.mgl.DEPTH_TEST)
         else:
-            self._render_logo_layer(s, rot_mat, 0.0, (0.0, 0.0), float(s["rgb_split"]))
+            self._render_logo_layer(
+                s, rot_mat, "front", (0.0, 0.0), rgb_split, depth=0.0)
         front_texture = self.layer[0]
 
         if s["glow"] > 0 or s["bloom"] > 0:
             effect_scale = float(s.get("effect_scale", 1.0))
-            blur_radius = max(
-                1.0, (2.0 + s["glow"] * 2.0 + s["bloom"] * 5.0) * effect_scale)
-            blurred = self._blur(front_texture, blur_radius)
             if s["glow"] > 0:
-                self._effect(blurred, s["glow_color"],
-                             float(s["glow"]) / 100.0, False)
+                glow_sigma = max(1.0, (3.0 + float(s["glow"]) * 0.24) * effect_scale)
+                blurred = self._blur(front_texture, glow_sigma)
+                self._effect(
+                    blurred, s["glow_color"],
+                    min(1.85, float(s["glow"]) / 100.0 * 1.7), False)
             if s["bloom"] > 0:
-                self._effect(blurred, s["glow_color"],
-                             float(s["bloom"]) / 100.0, True)
+                bloom_sigma = max(1.0, (6.0 + float(s["bloom"]) * 0.40) * effect_scale)
+                blurred = self._blur(front_texture, bloom_sigma)
+                self._effect(
+                    blurred, s["glow_color"],
+                    min(1.7, float(s["bloom"]) / 100.0 * 1.5), True)
 
         self._composite(front_texture, unpremul=transparent)
         current = self.canvas_a if self.current_canvas == 0 else self.canvas_b
@@ -1135,12 +1452,16 @@ class GpuRenderer:
         frame = np.frombuffer(raw, dtype=np.uint8).reshape(self.height, self.width, 4)
         frame = np.flipud(frame).copy()
         if transparent:
+            # Keep fully transparent pixels free of dirty RGB so VJ tools
+            # do not show a dark fringe around the logo.
+            frame[frame[:, :, 3] == 0, :3] = 0
             return frame
         return frame[:, :, :3].copy()
 
     def release(self):
         try:
             self._logo_ref = None
+            self._release_mesh_gpu()
             if self.logo_texture is not None:
                 self.logo_texture.release()
             if self.bg_texture is not None:
@@ -1152,11 +1473,15 @@ class GpuRenderer:
                     pair[0].release()
                     if len(pair) > 2 and pair[2] is not None:
                         pair[2].release()
+            self._release_target(self.blur_small_a)
+            self._release_target(self.blur_small_b)
+            self.blur_small_a = None
+            self.blur_small_b = None
             for name in (
-                "side_vao", "side_vbo", "logo_vao", "composite_vao", "blur_vao",
+                "logo_vao", "composite_vao", "blur_vao", "copy_vao",
                 "effect_vao", "gradient_vao", "bg_image_vao", "vbo", "ibo",
                 "logo_program", "side_program", "composite_program",
-                "blur_program", "effect_program", "gradient_program", "bg_image_program"
+                "blur_program", "copy_program", "effect_program", "gradient_program", "bg_image_program"
             ):
                 obj = getattr(self, name, None)
                 if obj is not None:
@@ -1239,7 +1564,8 @@ class PreviewWidget(QLabel):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("SVG VJ Studio")
+        self.setWindowTitle("EasyTo3DLogo")
+        self.setWindowIcon(load_app_icon())
         self.setMinimumSize(720, 520)
         self.setAcceptDrops(True)
         screen = QApplication.primaryScreen()
@@ -1275,7 +1601,7 @@ class MainWindow(QMainWindow):
 
         header = QHBoxLayout()
         titlebox = QVBoxLayout()
-        title = QLabel("SVG VJ STUDIO")
+        title = QLabel("EasyTo3DLogo")
         title.setStyleSheet("font-size:20pt;font-weight:800;letter-spacing:1px;")
         subtitle = QLabel("GPU 3D 로고 모션 · 재질/조명 · 알파 출력 · OpenGL + FFmpeg")
         subtitle.setObjectName("muted")
@@ -1353,20 +1679,41 @@ class MainWindow(QMainWindow):
         left.addWidget(file_group)
         self.body_splitter.addWidget(left_widget)
 
-        # Right column: scrollable settings
-        self.settings_scroll = QScrollArea()
-        self.settings_scroll.setWidgetResizable(True)
-        self.settings_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self.settings_scroll.setMinimumWidth(290)
-        self.settings_scroll.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
-        settings_content = QWidget()
-        right = QVBoxLayout(settings_content)
-        right.setContentsMargins(2, 2, 8, 2)
-        right.setSpacing(10)
-        self.settings_scroll.setWidget(settings_content)
-        self.body_splitter.addWidget(self.settings_scroll)
+        # Right column: tabbed settings, render controls stay visible.
+        right_panel = QWidget()
+        right_panel_layout = QVBoxLayout(right_panel)
+        right_panel_layout.setContentsMargins(0, 0, 0, 0)
+        right_panel_layout.setSpacing(8)
+        self.settings_tabs = QTabWidget()
+        self.settings_tabs.setMinimumWidth(290)
+        self.settings_tabs.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
+
+        def _make_settings_tab():
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            scroll.setFrameShape(QFrame.Shape.NoFrame)
+            content = QWidget()
+            layout = QVBoxLayout(content)
+            layout.setContentsMargins(2, 2, 8, 2)
+            layout.setSpacing(10)
+            scroll.setWidget(content)
+            return scroll, layout
+
+        geo_tab, geo_layout = _make_settings_tab()
+        mat_tab, mat_layout = _make_settings_tab()
+        light_tab, light_layout = _make_settings_tab()
+        fx_tab, fx_layout = _make_settings_tab()
+        export_tab, export_layout = _make_settings_tab()
+        self.settings_tabs.addTab(geo_tab, "지오메트리")
+        self.settings_tabs.addTab(mat_tab, "재질")
+        self.settings_tabs.addTab(light_tab, "조명/카메라")
+        self.settings_tabs.addTab(fx_tab, "효과")
+        self.settings_tabs.addTab(export_tab, "출력")
+        right_panel_layout.addWidget(self.settings_tabs, 1)
+        self.body_splitter.addWidget(right_panel)
         self.body_splitter.setStretchFactor(0, 3)
         self.body_splitter.setStretchFactor(1, 2)
+        right = geo_layout
 
         # 3D Animation
         anim_group = QGroupBox("3D 애니메이션")
@@ -1407,6 +1754,24 @@ class MainWindow(QMainWindow):
         self.extrusion.setRange(0, 200)
         self.extrusion.setValue(0)
         self.extrusion.setSuffix(" px")
+        self.bevel_width = QSpinBox()
+        self.bevel_width.setRange(0, 40)
+        self.bevel_width.setValue(0)
+        self.bevel_width.setSuffix(" px")
+        self.bevel_depth = QSpinBox()
+        self.bevel_depth.setRange(0, 80)
+        self.bevel_depth.setValue(0)
+        self.bevel_depth.setSuffix(" px")
+        self.bevel_segments = QSpinBox()
+        self.bevel_segments.setRange(1, 8)
+        self.bevel_segments.setValue(3)
+        self.bevel_profile = QComboBox()
+        self.bevel_profile.addItem("라운드", "round")
+        self.bevel_profile.addItem("직선", "linear")
+        self.bevel_profile.addItem("오목", "concave")
+        self.bevel_smoothness = QSlider(Qt.Orientation.Horizontal)
+        self.bevel_smoothness.setRange(0, 100)
+        self.bevel_smoothness.setValue(75)
         for r, (label, widget) in enumerate([
             ("모션 유형", self.anim_mode), ("회전 축", self.axis),
             ("회전 방향", self.direction), ("재생 길이", self.duration),
@@ -1415,6 +1780,11 @@ class MainWindow(QMainWindow):
             ("기울기 Y", self._wrap_slider(self.tilt_y, lambda v: f"{v}°")),
             ("로고 크기", self._wrap_slider(self.logo_scale, lambda v: f"{round(v / 82.0 * 100)}%")),
             ("3D 돌출", self.extrusion),
+            ("베벨 폭", self.bevel_width),
+            ("베벨 깊이", self.bevel_depth),
+            ("베벨 분할", self.bevel_segments),
+            ("베벨 프로파일", self.bevel_profile),
+            ("베벨 부드러움", self._wrap_slider(self.bevel_smoothness, lambda v: f"{v}%")),
         ]):
             ag.addWidget(QLabel(label), r, 0)
             ag.addWidget(widget, r, 1)
@@ -1454,7 +1824,96 @@ class MainWindow(QMainWindow):
         ]):
             cg.addWidget(QLabel(label), r, 0)
             cg.addWidget(widget, r, 1)
-        right.addWidget(color_group)
+        mat_layout.addWidget(color_group)
+
+        material_group = QGroupBox("3D 재질")
+        mg = QGridLayout(material_group)
+        self.front_material = QComboBox()
+        self.side_material = QComboBox()
+        self.bevel_material = QComboBox()
+        for combo in (self.front_material, self.side_material, self.bevel_material):
+            for label, key in MATERIAL_PRESETS:
+                combo.addItem(label, key)
+        self.side_material.setCurrentIndex(self.side_material.findData("custom"))
+        self.bevel_material.setCurrentIndex(self.bevel_material.findData("custom"))
+        self.front_metallic = QSlider(Qt.Orientation.Horizontal)
+        self.front_metallic.setRange(0, 100)
+        self.front_metallic.setValue(0)
+        self.front_roughness = QSlider(Qt.Orientation.Horizontal)
+        self.front_roughness.setRange(4, 100)
+        self.front_roughness.setValue(55)
+        self.side_metallic = QSlider(Qt.Orientation.Horizontal)
+        self.side_metallic.setRange(0, 100)
+        self.side_metallic.setValue(35)
+        self.side_roughness = QSlider(Qt.Orientation.Horizontal)
+        self.side_roughness.setRange(4, 100)
+        self.side_roughness.setValue(45)
+        self.bevel_metallic = QSlider(Qt.Orientation.Horizontal)
+        self.bevel_metallic.setRange(0, 100)
+        self.bevel_metallic.setValue(35)
+        self.bevel_roughness = QSlider(Qt.Orientation.Horizontal)
+        self.bevel_roughness.setRange(4, 100)
+        self.bevel_roughness.setValue(40)
+        for r, (label, widget) in enumerate([
+            ("전면 재질", self.front_material),
+            ("전면 금속성", self._wrap_slider(self.front_metallic, lambda v: f"{v}%")),
+            ("전면 거칠기", self._wrap_slider(self.front_roughness, lambda v: f"{v}%")),
+            ("측면 재질 프리셋", self.side_material),
+            ("측면 금속성", self._wrap_slider(self.side_metallic, lambda v: f"{v}%")),
+            ("측면 거칠기", self._wrap_slider(self.side_roughness, lambda v: f"{v}%")),
+            ("베벨 재질", self.bevel_material),
+            ("베벨 금속성", self._wrap_slider(self.bevel_metallic, lambda v: f"{v}%")),
+            ("베벨 거칠기", self._wrap_slider(self.bevel_roughness, lambda v: f"{v}%")),
+        ]):
+            mg.addWidget(QLabel(label), r, 0)
+            mg.addWidget(widget, r, 1)
+        mat_layout.addWidget(material_group)
+        mat_layout.addStretch()
+
+        light_group = QGroupBox("조명 / 카메라")
+        lg = QGridLayout(light_group)
+        self.light_intensity = QSlider(Qt.Orientation.Horizontal)
+        self.light_intensity.setRange(0, 200)
+        self.light_intensity.setValue(100)
+        self.fill_intensity = QSlider(Qt.Orientation.Horizontal)
+        self.fill_intensity.setRange(0, 200)
+        self.fill_intensity.setValue(35)
+        self.rim_intensity = QSlider(Qt.Orientation.Horizontal)
+        self.rim_intensity.setRange(0, 200)
+        self.rim_intensity.setValue(28)
+        self.ambient_light = QSlider(Qt.Orientation.Horizontal)
+        self.ambient_light.setRange(0, 100)
+        self.ambient_light.setValue(32)
+        self.camera_fov = QSlider(Qt.Orientation.Horizontal)
+        self.camera_fov.setRange(12, 80)
+        self.camera_fov.setValue(35)
+        self.camera_distance = QSlider(Qt.Orientation.Horizontal)
+        self.camera_distance.setRange(0, 800)
+        self.camera_distance.setValue(0)
+        self.camera_rot_x = QSlider(Qt.Orientation.Horizontal)
+        self.camera_rot_x.setRange(-60, 60)
+        self.camera_rot_x.setValue(0)
+        self.camera_rot_y = QSlider(Qt.Orientation.Horizontal)
+        self.camera_rot_y.setRange(-60, 60)
+        self.camera_rot_y.setValue(0)
+        self.camera_projection = QComboBox()
+        self.camera_projection.addItem("원근 (Perspective)", "perspective")
+        self.camera_projection.addItem("직교 (Orthographic)", "orthographic")
+        for r, (label, widget) in enumerate([
+            ("주광 강도", self._wrap_slider(self.light_intensity, lambda v: f"{v}%")),
+            ("보조광", self._wrap_slider(self.fill_intensity, lambda v: f"{v}%")),
+            ("림 라이트", self._wrap_slider(self.rim_intensity, lambda v: f"{v}%")),
+            ("환경광", self._wrap_slider(self.ambient_light, lambda v: f"{v}%")),
+            ("카메라 FOV", self._wrap_slider(self.camera_fov, lambda v: f"{v}°")),
+            ("카메라 거리", self._wrap_slider(self.camera_distance, lambda v: f"{v}")),
+            ("카메라 회전 X", self._wrap_slider(self.camera_rot_x, lambda v: f"{v}°")),
+            ("카메라 회전 Y", self._wrap_slider(self.camera_rot_y, lambda v: f"{v}°")),
+            ("투영", self.camera_projection),
+        ]):
+            lg.addWidget(QLabel(label), r, 0)
+            lg.addWidget(widget, r, 1)
+        light_layout.addWidget(light_group)
+        light_layout.addStretch()
 
         # Visual effects
         fx_group = QGroupBox("시각 효과")
@@ -1479,7 +1938,8 @@ class MainWindow(QMainWindow):
         ]):
             fx.addWidget(QLabel(label), r, 0)
             fx.addWidget(widget, r, 1)
-        right.addWidget(fx_group)
+        fx_layout.addWidget(fx_group)
+        fx_layout.addStretch()
 
         # Background / Output
         out_group = QGroupBox("배경 / 출력 설정")
@@ -1536,7 +1996,7 @@ class MainWindow(QMainWindow):
         ]):
             og.addWidget(QLabel(label), r, 0)
             og.addWidget(widget, r, 1)
-        right.addWidget(out_group)
+        export_layout.addWidget(out_group)
 
         # Render controls
         render_group = QGroupBox("렌더링")
@@ -1558,8 +2018,9 @@ class MainWindow(QMainWindow):
         rg.addWidget(self.progress)
         rg.addWidget(self.progress_text)
         rg.addLayout(btn_row)
-        right.addWidget(render_group)
-        right.addStretch()
+        geo_layout.addStretch()
+        export_layout.addStretch()
+        right_panel_layout.addWidget(render_group)
 
         self.timer = QTimer(self)
         self.timer.setInterval(self.preview_interval_ms)
@@ -1574,7 +2035,15 @@ class MainWindow(QMainWindow):
         for widget in [
             self.anim_mode, self.axis, self.direction, self.duration, self.rotation,
             self.easing, self.tilt_x, self.tilt_y, self.logo_scale, self.extrusion,
+            self.bevel_width, self.bevel_depth, self.bevel_segments, self.bevel_profile,
+            self.bevel_smoothness,
             self.color_mode, self.side_color_mode, self.side_shininess, self.light_angle,
+            self.front_material, self.side_material, self.bevel_material,
+            self.front_metallic, self.front_roughness, self.side_metallic, self.side_roughness,
+            self.bevel_metallic, self.bevel_roughness,
+            self.light_intensity, self.fill_intensity, self.rim_intensity, self.ambient_light,
+            self.camera_fov, self.camera_distance, self.camera_rot_x, self.camera_rot_y,
+            self.camera_projection,
             self.glow, self.bloom, self.rgb_split, self.bg_mode, self.grad_dir,
             self.width_spin, self.height_spin, self.fps, self.format,
         ]:
@@ -1827,12 +2296,35 @@ class MainWindow(QMainWindow):
             "tilt_y": self.tilt_y.value(),
             "logo_scale": self.logo_scale.value() / 82.0,
             "extrusion": self.extrusion.value(),
+            "bevel_width": self.bevel_width.value(),
+            "bevel_depth": self.bevel_depth.value(),
+            "bevel_segments": self.bevel_segments.value(),
+            "bevel_profile": self.bevel_profile.currentData(),
+            "bevel_smoothness": self.bevel_smoothness.value() / 100.0,
             "color_mode": self.color_mode.currentData(),
             "logo_color": (self.logo_color.red(), self.logo_color.green(), self.logo_color.blue()),
             "side_color_mode": self.side_color_mode.currentData(),
             "side_color": (self.side_color.red(), self.side_color.green(), self.side_color.blue()),
             "side_shininess": self.side_shininess.value(),
             "light_angle": self.light_angle.value(),
+            "front_material": self.front_material.currentData(),
+            "side_material": self.side_material.currentData(),
+            "bevel_material": self.bevel_material.currentData(),
+            "front_metallic": self.front_metallic.value() / 100.0,
+            "front_roughness": self.front_roughness.value() / 100.0,
+            "side_metallic": self.side_metallic.value() / 100.0,
+            "side_roughness": self.side_roughness.value() / 100.0,
+            "bevel_metallic": self.bevel_metallic.value() / 100.0,
+            "bevel_roughness": self.bevel_roughness.value() / 100.0,
+            "light_intensity": self.light_intensity.value() / 100.0,
+            "fill_intensity": self.fill_intensity.value() / 100.0,
+            "rim_intensity": self.rim_intensity.value() / 100.0,
+            "ambient_light": self.ambient_light.value() / 100.0,
+            "camera_fov": self.camera_fov.value(),
+            "camera_distance": float(self.camera_distance.value()),
+            "camera_rot_x": self.camera_rot_x.value(),
+            "camera_rot_y": self.camera_rot_y.value(),
+            "camera_projection": self.camera_projection.currentData(),
             "background": (self.bg_color.red(), self.bg_color.green(), self.bg_color.blue()),
             "background2": (self.bg_color2.red(), self.bg_color2.green(), self.bg_color2.blue()),
             "gradient_dir": self.grad_dir.currentData(),
@@ -1865,12 +2357,35 @@ class MainWindow(QMainWindow):
             "tilt_y": self.tilt_y.value(),
             "logo_scale": self.logo_scale.value(),
             "extrusion": self.extrusion.value(),
+            "bevel_width": self.bevel_width.value(),
+            "bevel_depth": self.bevel_depth.value(),
+            "bevel_segments": self.bevel_segments.value(),
+            "bevel_profile": self.bevel_profile.currentData(),
+            "bevel_smoothness": self.bevel_smoothness.value(),
             "color_mode": self.color_mode.currentData(),
             "logo_color": self.logo_color.name(),
             "side_color_mode": self.side_color_mode.currentData(),
             "side_color": self.side_color.name(),
             "side_shininess": self.side_shininess.value(),
             "light_angle": self.light_angle.value(),
+            "front_material": self.front_material.currentData(),
+            "side_material": self.side_material.currentData(),
+            "bevel_material": self.bevel_material.currentData(),
+            "front_metallic": self.front_metallic.value(),
+            "front_roughness": self.front_roughness.value(),
+            "side_metallic": self.side_metallic.value(),
+            "side_roughness": self.side_roughness.value(),
+            "bevel_metallic": self.bevel_metallic.value(),
+            "bevel_roughness": self.bevel_roughness.value(),
+            "light_intensity": self.light_intensity.value(),
+            "fill_intensity": self.fill_intensity.value(),
+            "rim_intensity": self.rim_intensity.value(),
+            "ambient_light": self.ambient_light.value(),
+            "camera_fov": self.camera_fov.value(),
+            "camera_distance": self.camera_distance.value(),
+            "camera_rot_x": self.camera_rot_x.value(),
+            "camera_rot_y": self.camera_rot_y.value(),
+            "camera_projection": self.camera_projection.currentData(),
             "glow": self.glow.value(),
             "bloom": self.bloom.value(),
             "rgb_split": self.rgb_split.value(),
@@ -1946,6 +2461,16 @@ class MainWindow(QMainWindow):
             self.logo_scale.setValue(int(data["logo_scale"]))
         if "extrusion" in data:
             self.extrusion.setValue(int(data["extrusion"]))
+        if "bevel_width" in data:
+            self.bevel_width.setValue(int(data["bevel_width"]))
+        if "bevel_depth" in data:
+            self.bevel_depth.setValue(int(data["bevel_depth"]))
+        if "bevel_segments" in data:
+            self.bevel_segments.setValue(int(data["bevel_segments"]))
+        set_combo_data(self.bevel_profile, data.get("bevel_profile"))
+        if "bevel_smoothness" in data:
+            smooth = float(data["bevel_smoothness"])
+            self.bevel_smoothness.setValue(int(round(smooth * 100.0 if smooth <= 1.0 else smooth)))
         set_combo_data(self.color_mode, data.get("color_mode"))
         set_color("logo_color", self.logo_color_btn, data.get("logo_color"))
         set_combo_data(self.side_color_mode, data.get("side_color_mode"))
@@ -1955,6 +2480,38 @@ class MainWindow(QMainWindow):
             self.side_shininess.setValue(int(data["side_shininess"]))
         if "light_angle" in data:
             self.light_angle.setValue(int(data["light_angle"]))
+        set_combo_data(self.front_material, data.get("front_material"))
+        set_combo_data(self.side_material, data.get("side_material"))
+        set_combo_data(self.bevel_material, data.get("bevel_material"))
+        if "front_metallic" in data:
+            self.front_metallic.setValue(int(data["front_metallic"]))
+        if "front_roughness" in data:
+            self.front_roughness.setValue(int(data["front_roughness"]))
+        if "side_metallic" in data:
+            self.side_metallic.setValue(int(data["side_metallic"]))
+        if "side_roughness" in data:
+            self.side_roughness.setValue(int(data["side_roughness"]))
+        if "bevel_metallic" in data:
+            self.bevel_metallic.setValue(int(data["bevel_metallic"]))
+        if "bevel_roughness" in data:
+            self.bevel_roughness.setValue(int(data["bevel_roughness"]))
+        if "light_intensity" in data:
+            self.light_intensity.setValue(int(data["light_intensity"]))
+        if "fill_intensity" in data:
+            self.fill_intensity.setValue(int(data["fill_intensity"]))
+        if "rim_intensity" in data:
+            self.rim_intensity.setValue(int(data["rim_intensity"]))
+        if "ambient_light" in data:
+            self.ambient_light.setValue(int(data["ambient_light"]))
+        if "camera_fov" in data:
+            self.camera_fov.setValue(int(data["camera_fov"]))
+        if "camera_distance" in data:
+            self.camera_distance.setValue(int(data["camera_distance"]))
+        if "camera_rot_x" in data:
+            self.camera_rot_x.setValue(int(data["camera_rot_x"]))
+        if "camera_rot_y" in data:
+            self.camera_rot_y.setValue(int(data["camera_rot_y"]))
+        set_combo_data(self.camera_projection, data.get("camera_projection"))
         if "glow" in data:
             self.glow.setValue(int(data["glow"]))
         if "bloom" in data:
@@ -2002,6 +2559,8 @@ class MainWindow(QMainWindow):
             output_height = max(1, int(s["height"]))
             preview_scale = min(480.0 / output_width, 270.0 / output_height)
             s["extrusion"] = float(s["extrusion"]) * preview_scale
+            s["bevel_width"] = float(s.get("bevel_width", 0.0)) * preview_scale
+            s["bevel_depth"] = float(s.get("bevel_depth", 0.0)) * preview_scale
             s["rgb_split"] = float(s["rgb_split"]) * preview_scale
             s["effect_scale"] = preview_scale
             s["width"], s["height"] = 480, 270
@@ -2165,7 +2724,18 @@ class MainWindow(QMainWindow):
 
 
 def main():
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+                "com.kushkim.easytodlogo"
+            )
+        except Exception:
+            pass
     app = QApplication(sys.argv)
+    app.setApplicationName("EasyTo3DLogo")
+    app.setApplicationDisplayName("EasyTo3DLogo")
+    app.setWindowIcon(load_app_icon())
     app.setStyleSheet(APP_STYLE)
     win = MainWindow()
     win.show()
