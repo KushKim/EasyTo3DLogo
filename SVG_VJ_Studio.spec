@@ -1,3 +1,4 @@
+
 # -*- mode: python ; coding: utf-8 -*-
 
 import os
@@ -7,8 +8,10 @@ from pathlib import Path
 from PyInstaller.utils.hooks import collect_all
 
 
-PROJECT_DIR = Path(__file__).resolve().parent
+# PyInstaller spec 파일의 실제 위치
+PROJECT_DIR = Path(SPECPATH).resolve()
 
+# FFmpeg 경로
 FFMPEG_DIR = os.environ.get("FFMPEG_DIR")
 
 if not FFMPEG_DIR:
@@ -67,7 +70,7 @@ for file_path in ffmpeg_files:
 # --------------------------------------------------
 
 a = Analysis(
-    ["Main.py"],
+    [str(PROJECT_DIR / "Main.py")],
     pathex=[str(PROJECT_DIR)],
     binaries=binaries,
     datas=datas,
