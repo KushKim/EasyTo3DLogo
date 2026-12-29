@@ -1,3 +1,4 @@
+
 name: Build and Release
 
 on:
@@ -11,19 +12,15 @@ permissions:
   contents: write
 
 jobs:
-
   # ================================================
   # Windows x64
   # ================================================
 
   build-windows:
-
     name: Build Windows x64
-
     runs-on: windows-latest
 
     steps:
-
       - name: Checkout
         uses: actions/checkout@v4
 
@@ -97,19 +94,15 @@ jobs:
           path: EasyTo3DLogo-Windows-x64.zip
           if-no-files-found: error
 
-
   # ================================================
   # macOS Apple Silicon ARM64
   # ================================================
 
   build-macos:
-
     name: Build macOS ARM64
-
-    runs-on: macos-14
+    runs-on: macos-15
 
     steps:
-
       - name: Checkout
         uses: actions/checkout@v4
 
@@ -192,13 +185,11 @@ jobs:
           path: EasyTo3DLogo-macOS-arm64.zip
           if-no-files-found: error
 
-
   # ================================================
   # GitHub Release
   # ================================================
 
   release:
-
     name: Publish GitHub Release
 
     needs:
@@ -210,7 +201,6 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
