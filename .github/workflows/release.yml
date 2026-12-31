@@ -186,6 +186,97 @@ jobs:
           if-no-files-found: error
 
   # ================================================
+  # macOS Intel x64
+  # ================================================
+
+  build-macos-intel:
+    name: Build macOS Intel x64
+    runs-on: macos-15-intel
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify architecture
+        shell: bash
+        run: |
+          echo "Architecture: $(uname -m)"
+
+          if [ "$(uname -m)" != "x86_64" ]; then
+            echo "This runner is not Intel macOS (x86_64)."
+            exit 1
+          fi
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Download FFmpeg
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          FFMPEG_ROOT="$RUNNER_TEMP/ffmpeg"
+          mkdir -p "$FFMPEG_ROOT"
+
+          curl -fL \
+            "https://ffmpeg.martin-riedl.de/redirect/latest/macos/amd64/release/ffmpeg.zip" \
+            -o "$RUNNER_TEMP/ffmpeg.zip"
+
+          unzip -o "$RUNNER_TEMP/ffmpeg.zip" -d "$FFMPEG_ROOT"
+
+          FFMPEG_SOURCE="$(find "$FFMPEG_ROOT" -type f -name ffmpeg -print -quit)"
+
+          if [ -z "$FFMPEG_SOURCE" ]; then
+            echo "FFmpeg executable not found."
+            exit 1
+          fi
+
+          mkdir -p "$FFMPEG_ROOT/bin"
+
+          cp "$FFMPEG_SOURCE" "$FFMPEG_ROOT/bin/ffmpeg"
+          chmod +x "$FFMPEG_ROOT/bin/ffmpeg"
+
+          echo "FFMPEG_DIR=$FFMPEG_ROOT/bin" >> "$GITHUB_ENV"
+
+      - name: Build application
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python -m PyInstaller --noconfirm --clean SVG_VJ_Studio.spec
+
+          if [ ! -d "dist/EasyTo3DLogo.app" ]; then
+            echo "Application bundle was not created."
+            exit 1
+          fi
+
+      - name: Create ZIP
+        shell: bash
+        run: |
+          ditto \
+            -c \
+            -k \
+            --sequesterRsrc \
+            --keepParent \
+            "dist/EasyTo3DLogo.app" \
+            "EasyTo3DLogo-macOS-x64.zip"
+
+      - name: Upload macOS Intel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: EasyTo3DLogo-macOS-x64
+          path: EasyTo3DLogo-macOS-x64.zip
+          if-no-files-found: error
+
+  # ================================================
   # GitHub Release
   # ================================================
 
@@ -195,6 +286,7 @@ jobs:
     needs:
       - build-windows
       - build-macos
+      - build-macos-intel
 
     if: startsWith(github.ref, 'refs/tags/')
 
