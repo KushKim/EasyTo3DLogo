@@ -2,7 +2,7 @@
 
 SVG, PNG 같은 2D 로고를 3D로 돌출하고, 회전 모션과 재질·조명·글로우를 입혀 VJ용 영상으로 내보내는 데스크톱 앱입니다.
 
-Windows x64와 macOS Apple Silicon을 지원합니다.
+Windows x64와 macOS(Apple Silicon · Intel)를 지원합니다.
 
 ## 다운로드
 
@@ -10,6 +10,7 @@ Windows x64와 macOS Apple Silicon을 지원합니다.
 
 - Windows: `EasyTo3DLogo-Windows-x64.zip`
 - macOS Apple Silicon: `EasyTo3DLogo-macOS-arm64.zip`
+- macOS Intel: `EasyTo3DLogo-macOS-x64.zip`
 
 배포본에는 FFmpeg가 포함되어 있습니다. 압축을 푼 뒤 실행 파일을 열면 됩니다.
 
